@@ -1,4 +1,4 @@
-"""Send a Telegram message when a new movie appears at VOX City Centre Almaza."""
+"""Send a Telegram message when a new movie appears at Scene Cinemas District 5."""
 
 import html
 import json
@@ -8,69 +8,80 @@ import time
 from pathlib import Path
 
 import requests
-from bs4 import BeautifulSoup
 
-SITE = "https://egy.voxcinemas.com"
-PAGE = f"{SITE}/showtimes/city-centre-almaza"
+CINEMA = "Scene Cinemas District 5"
+PAGE = "https://scenecinemas.com/english/d5"
+DATA_MARKER = "window.SCENE_BRANCH_PROGRAM = "
 SEEN_FILE = Path(__file__).with_name("seen.json")
-HEADERS = {"User-Agent": "AlmazaMovieBot/1.0 (personal new-movie notifier)"}
+HEADERS = {"User-Agent": "CinemaBot/1.0 (personal new-movie notifier)"}
+
+
+def setting(*names):
+    for name in names:
+        value = os.environ.get(name, "").strip()
+        if value:
+            return value
+    sys.exit(f"Missing secret: {' or '.join(names)}")
 
 
 def fetch_page():
-    response = requests.get(PAGE, headers=HEADERS, timeout=30)
-    if response.status_code in (403, 429):
-        sys.exit(f"VOX refused the request (HTTP {response.status_code}).")
-    response.raise_for_status()
+    try:
+        response = requests.get(PAGE, headers=HEADERS, timeout=30)
+    except requests.RequestException as error:
+        sys.exit(f"Could not reach the cinema site: {type(error).__name__}")
+    if not response.ok:
+        sys.exit(f"The cinema site answered HTTP {response.status_code}.")
     return response.text
 
 
 def parse_movies(page):
-    soup = BeautifulSoup(page, "html.parser")
-    if not soup.select_one("section.showtimes"):
-        sys.exit("The page does not look as expected: blocked, or the site changed.")
+    """Return the movies that have at least one showtime this week."""
+    start = page.find(DATA_MARKER)
+    if start == -1:
+        sys.exit("Movie data not found: blocked, or the site changed.")
+    program, _ = json.JSONDecoder().raw_decode(page[start + len(DATA_MARKER):])
 
     movies = []
-    for card in soup.select("article.movie-compare[data-slug]"):
-        title = card.select_one("h2")
-        rating = card.select_one(".classification")
-        details = [rating] if rating else []
-        details += card.select(".tag")
-
-        times = []
-        for group in card.select("ol.showtimes > li"):
-            name = group.find("strong")
-            slots = [a.get_text(strip=True) for a in group.select("a.showtime")]
-            if name and slots:
-                times.append(f"{name.get_text(strip=True)}: {', '.join(slots)}")
-
-        slug = card["data-slug"]
+    for film in program["films"]:
+        # An empty "days" can arrive as a list instead of an object.
+        days = film.get("days") or {}
+        dates = sorted(d for d, halls in days.items() if halls) if days else []
+        if not dates:
+            continue
+        details = [film.get(k) for k in ("age", "genre", "runtime", "language")]
         movies.append({
-            "slug": slug,
-            "title": title.get_text(strip=True) if title else slug,
-            "details": " | ".join(d.get_text(strip=True) for d in details),
-            "times": times,
+            "id": film["id"],
+            "title": film["title"],
+            "details": " | ".join(d for d in details if d),
+            "date": dates[0],
+            "times": [
+                f"{hall['format']}: {', '.join(dict.fromkeys(hall['times']))}"
+                for hall in days[dates[0]]
+            ],
+            "url": film["url"],
         })
     return movies
 
 
 def movie_message(movie):
-    lines = [f"🎬 <b>فيلم جديد في VOX ألماظة</b>\n\n<b>{html.escape(movie['title'])}</b>"]
-    if movie["details"]:
-        lines.append(html.escape(movie["details"]))
-    if movie["times"]:
-        lines.append("\n🕐 مواعيد النهارده:")
-        lines += [html.escape(t) for t in movie["times"]]
-    lines.append(f"\n{SITE}/movies/{movie['slug']}")
+    lines = [
+        f"🎬 <b>فيلم جديد في {CINEMA}</b>\n",
+        f"<b>{html.escape(movie['title'])}</b>",
+        html.escape(movie["details"]),
+        f"\n🕐 مواعيد يوم {movie['date']}:",
+        *(html.escape(t) for t in movie["times"]),
+        f"\n{html.escape(movie['url'])}",
+    ]
     return "\n".join(lines)
 
 
 def send(text):
-    token = os.environ["TOKEN"].strip()
-    chat_id = os.environ["CHAT_ID"].strip()
+    token = setting("TELEGRAM_BOT_TOKEN", "TOKEN")
+    chat_id = setting("TELEGRAM_CHAT_ID", "CHAT_ID")
     try:
         response = requests.post(
             f"https://api.telegram.org/bot{token}/sendMessage",
-            json={"chat_id": chat_id, "text": text[:4000], "parse_mode": "HTML"},
+            json={"chat_id": chat_id, "text": text, "parse_mode": "HTML"},
             timeout=30,
         )
     except requests.RequestException as error:
@@ -86,10 +97,6 @@ def save_seen(seen):
 
 
 def main():
-    for name in ("TOKEN", "CHAT_ID"):
-        if not os.environ.get(name):
-            sys.exit(f"Missing secret: {name}")
-
     movies = parse_movies(fetch_page())
     print(f"Found {len(movies)} movies")
     if not movies:
@@ -98,16 +105,16 @@ def main():
     if not SEEN_FILE.exists():
         # First run: one summary message instead of one message per movie.
         titles = "\n".join(f"• {html.escape(m['title'])}" for m in movies)
-        send(f"✅ <b>البوت اشتغل</b>\n\nالمعروض النهارده في VOX ألماظة:\n{titles}")
-        save_seen({m["slug"] for m in movies})
+        send(f"✅ <b>البوت اشتغل</b>\n\nالمعروض في {CINEMA}:\n{titles}")
+        save_seen({m["id"] for m in movies})
         return
 
     seen = set(json.loads(SEEN_FILE.read_text(encoding="utf-8")))
     for movie in movies:
-        if movie["slug"] in seen:
+        if movie["id"] in seen:
             continue
         send(movie_message(movie))
-        seen.add(movie["slug"])
+        seen.add(movie["id"])
         save_seen(seen)  # after each send, so a later failure repeats nothing
         print(f"New: {movie['title']}")
 
