@@ -1,4 +1,4 @@
-"""Send a Telegram message when a new movie appears at Scene Cinemas District 5."""
+"""Send a Telegram message when a new movie appears at a Scene Cinemas branch."""
 
 import html
 import json
@@ -9,11 +9,16 @@ from pathlib import Path
 
 import requests
 
-CINEMA = "Scene Cinemas District 5"
-PAGE = "https://scenecinemas.com/english/d5"
+# The last part of each branch's address: https://scenecinemas.com/english/<branch>
+BRANCHES = ["d5", "cfc"]
+SITE = "https://scenecinemas.com/english"
 DATA_MARKER = "window.SCENE_BRANCH_PROGRAM = "
 SEEN_FILE = Path(__file__).with_name("seen.json")
 HEADERS = {"User-Agent": "CinemaBot/1.0 (personal new-movie notifier)"}
+
+
+class BranchError(Exception):
+    """One branch could not be read; the others can still be checked."""
 
 
 def setting(*names):
@@ -24,21 +29,21 @@ def setting(*names):
     sys.exit(f"Missing secret: {' or '.join(names)}")
 
 
-def fetch_page():
+def fetch_page(branch):
     try:
-        response = requests.get(PAGE, headers=HEADERS, timeout=30)
+        response = requests.get(f"{SITE}/{branch}", headers=HEADERS, timeout=30)
     except requests.RequestException as error:
-        sys.exit(f"Could not reach the cinema site: {type(error).__name__}")
+        raise BranchError(f"could not reach the site: {type(error).__name__}")
     if not response.ok:
-        sys.exit(f"The cinema site answered HTTP {response.status_code}.")
+        raise BranchError(f"the site answered HTTP {response.status_code}")
     return response.text
 
 
 def parse_movies(page):
-    """Return the movies that have at least one showtime this week."""
+    """Return the branch name and its movies with a showtime this week."""
     start = page.find(DATA_MARKER)
     if start == -1:
-        sys.exit("Movie data not found: blocked, or the site changed.")
+        raise BranchError("movie data not found: blocked, or the site changed")
     program, _ = json.JSONDecoder().raw_decode(page[start + len(DATA_MARKER):])
 
     movies = []
@@ -60,12 +65,12 @@ def parse_movies(page):
             ],
             "url": film["url"],
         })
-    return movies
+    return f"Scene Cinemas {program['branchName']}", movies
 
 
-def movie_message(movie):
+def movie_message(cinema, movie):
     lines = [
-        f"🎬 <b>فيلم جديد في {CINEMA}</b>\n",
+        f"🎬 <b>فيلم جديد في {html.escape(cinema)}</b>\n",
         f"<b>{html.escape(movie['title'])}</b>",
         html.escape(movie["details"]),
         f"\n🕐 مواعيد يوم {movie['date']}:",
@@ -96,27 +101,49 @@ def save_seen(seen):
     SEEN_FILE.write_text(json.dumps(sorted(seen), indent=2) + "\n", encoding="utf-8")
 
 
-def main():
-    movies = parse_movies(fetch_page())
-    print(f"Found {len(movies)} movies")
+def load_seen():
+    if not SEEN_FILE.exists():
+        return set()
+    saved = json.loads(SEEN_FILE.read_text(encoding="utf-8"))
+    # The one-branch version saved plain ids, all of them from District 5.
+    return {key if ":" in key else f"d5:{key}" for key in saved}
+
+
+def check_branch(branch, seen):
+    cinema, movies = parse_movies(fetch_page(branch))
+    print(f"{cinema}: found {len(movies)} movies")
     if not movies:
         return
 
-    if not SEEN_FILE.exists():
-        # First run: one summary message instead of one message per movie.
+    if not any(key.startswith(f"{branch}:") for key in seen):
+        # First run for this branch: one summary instead of one message per movie.
         titles = "\n".join(f"• {html.escape(m['title'])}" for m in movies)
-        send(f"✅ <b>البوت اشتغل</b>\n\nالمعروض في {CINEMA}:\n{titles}")
-        save_seen({m["id"] for m in movies})
+        send(f"✅ <b>البوت بيتابع {html.escape(cinema)}</b>\n\nالمعروض:\n{titles}")
+        seen.update(f"{branch}:{m['id']}" for m in movies)
+        save_seen(seen)
         return
 
-    seen = set(json.loads(SEEN_FILE.read_text(encoding="utf-8")))
     for movie in movies:
-        if movie["id"] in seen:
+        key = f"{branch}:{movie['id']}"
+        if key in seen:
             continue
-        send(movie_message(movie))
-        seen.add(movie["id"])
+        send(movie_message(cinema, movie))
+        seen.add(key)
         save_seen(seen)  # after each send, so a later failure repeats nothing
         print(f"New: {movie['title']}")
+
+
+def main():
+    seen = load_seen()
+    failed = False
+    for branch in BRANCHES:
+        try:
+            check_branch(branch, seen)
+        except BranchError as error:
+            print(f"{branch}: {error}")
+            failed = True
+    if failed:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
