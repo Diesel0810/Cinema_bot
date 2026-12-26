@@ -1,4 +1,4 @@
-"""Send a Telegram message when a new movie appears at a Scene Cinemas branch."""
+"""Send a Telegram message when a movie is added or removed at a Scene Cinemas branch."""
 
 import html
 import json
@@ -12,6 +12,7 @@ import requests
 # The last part of each branch's address: https://scenecinemas.com/english/<branch>
 BRANCHES = ["d5", "cfc"]
 SITE = "https://scenecinemas.com/english"
+CHECKS_BEFORE_REMOVED = 2  # a movie must be missing this many checks in a row
 DATA_MARKER = "window.SCENE_BRANCH_PROGRAM = "
 SEEN_FILE = Path(__file__).with_name("seen.json")
 HEADERS = {"User-Agent": "CinemaBot/1.0 (personal new-movie notifier)"}
@@ -80,6 +81,14 @@ def movie_message(cinema, movie):
     return "\n".join(lines)
 
 
+def removed_message(cinema, title):
+    return (
+        f"❌ <b>فيلم اتشال من {html.escape(cinema)}</b>\n\n"
+        f"<b>{html.escape(title)}</b>\n"
+        "مابقاش ليه مواعيد على الموقع."
+    )
+
+
 def send(text):
     token = setting("TELEGRAM_BOT_TOKEN", "TOKEN")
     chat_id = setting("TELEGRAM_CHAT_ID", "CHAT_ID")
@@ -98,39 +107,54 @@ def send(text):
 
 
 def save_seen(seen):
-    SEEN_FILE.write_text(json.dumps(sorted(seen), indent=2) + "\n", encoding="utf-8")
+    text = json.dumps(seen, ensure_ascii=False, indent=2, sort_keys=True)
+    SEEN_FILE.write_text(text + "\n", encoding="utf-8")
 
 
 def load_seen():
+    """Return {"branch:movie id": {"title": ..., "missed": checks missed in a row}}."""
     if not SEEN_FILE.exists():
-        return set()
+        return {}
     saved = json.loads(SEEN_FILE.read_text(encoding="utf-8"))
-    # The one-branch version saved plain ids, all of them from District 5.
-    return {key if ":" in key else f"d5:{key}" for key in saved}
+    if isinstance(saved, dict):
+        return saved
+    # Older versions saved a list of ids; ids without a branch are District 5.
+    keys = (key if ":" in key else f"d5:{key}" for key in saved)
+    return {key: {"title": "", "missed": 0} for key in keys}
 
 
 def check_branch(branch, seen):
     cinema, movies = parse_movies(fetch_page(branch))
     print(f"{cinema}: found {len(movies)} movies")
     if not movies:
-        return
+        return  # more likely a site problem than every movie being removed
 
-    if not any(key.startswith(f"{branch}:") for key in seen):
+    current = {f"{branch}:{m['id']}": m for m in movies}
+    known = [key for key in seen if key.startswith(f"{branch}:")]
+
+    if not known:
         # First run for this branch: one summary instead of one message per movie.
         titles = "\n".join(f"• {html.escape(m['title'])}" for m in movies)
         send(f"✅ <b>البوت بيتابع {html.escape(cinema)}</b>\n\nالمعروض:\n{titles}")
-        seen.update(f"{branch}:{m['id']}" for m in movies)
-        save_seen(seen)
-        return
 
-    for movie in movies:
-        key = f"{branch}:{movie['id']}"
-        if key in seen:
-            continue
-        send(movie_message(cinema, movie))
-        seen.add(key)
+    for key, movie in current.items():
+        if known and key not in seen:
+            send(movie_message(cinema, movie))
+            print(f"New: {movie['title']}")
+        seen[key] = {"title": movie["title"], "missed": 0}
         save_seen(seen)  # after each send, so a later failure repeats nothing
-        print(f"New: {movie['title']}")
+
+    for key in known:
+        if key in current:
+            continue
+        seen[key]["missed"] += 1
+        if seen[key]["missed"] >= CHECKS_BEFORE_REMOVED:
+            title = seen[key]["title"]
+            if title:  # entries from older versions have no title to show
+                send(removed_message(cinema, title))
+                print(f"Removed: {title}")
+            del seen[key]
+        save_seen(seen)
 
 
 def main():
