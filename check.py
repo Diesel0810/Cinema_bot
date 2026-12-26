@@ -65,8 +65,8 @@ def movie_message(movie):
 
 
 def send(text):
-    token = os.environ["TELEGRAM_BOT_TOKEN"].strip()
-    chat_id = os.environ["TELEGRAM_CHAT_ID"].strip()
+    token = os.environ["TOKEN"].strip()
+    chat_id = os.environ["CHAT_ID"].strip()
     try:
         response = requests.post(
             f"https://api.telegram.org/bot{token}/sendMessage",
@@ -86,7 +86,7 @@ def save_seen(seen):
 
 
 def main():
-    for name in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"):
+    for name in ("TOKEN", "CHAT_ID"):
         if not os.environ.get(name):
             sys.exit(f"Missing secret: {name}")
 
