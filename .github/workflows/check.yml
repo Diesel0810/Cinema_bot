@@ -2,7 +2,7 @@ name: Check VOX Almaza
 
 on:
   schedule:
-    - cron: "17 */3 * * *" # every 3 hours
+    - cron: "17 * * * *"
   workflow_dispatch: # manual "Run workflow" button
 
 permissions:
